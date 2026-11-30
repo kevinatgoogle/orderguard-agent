@@ -1,0 +1,252 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Ephemeral so the generated password is never persisted to Terraform state.
+ephemeral "random_password" "db_password" {
+  length           = 16
+  special          = true
+  override_special = "!#$%&*()-_=+[]{}<>:?"
+}
+
+# Cloud SQL Instance
+resource "google_sql_database_instance" "session_db" {
+  project          = var.project_id
+  name             = "${var.project_name}-db"
+  database_version = "POSTGRES_15"
+  region           = var.region
+  deletion_protection = false
+
+  settings {
+    tier = "db-custom-1-3840"
+
+    backup_configuration {
+      enabled = false
+    }
+    
+    # Enable IAM authentication
+    database_flags {
+      name  = "cloudsql.iam_authentication"
+      value = "on"
+    }
+  }
+
+  depends_on = [resource.google_project_service.services]
+}
+
+# Cloud SQL Database
+resource "google_sql_database" "database" {
+  project  = var.project_id
+  name     = "${var.project_name}" # Use project name for DB to avoid conflict with default 'postgres'
+  instance = google_sql_database_instance.session_db.name
+}
+
+# Cloud SQL User
+resource "google_sql_user" "db_user" {
+  project  = var.project_id
+  name     = "${var.project_name}" # Use project name for user to avoid conflict with default 'postgres'
+  instance = google_sql_database_instance.session_db.name
+
+  # Rotate by bumping password_wo_version and secret_data_wo_version together,
+  # then redeploying so running instances pick up the new password.
+  password_wo         = ephemeral.random_password.db_password.result
+  password_wo_version = 1
+}
+
+# Store the password in Secret Manager
+resource "google_secret_manager_secret" "db_password" {
+  project   = var.project_id
+  secret_id = "${var.project_name}-db-password"
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [resource.google_project_service.services]
+}
+
+resource "google_secret_manager_secret_version" "db_password" {
+  secret                 = google_secret_manager_secret.db_password.id
+  secret_data_wo         = ephemeral.random_password.db_password.result
+  secret_data_wo_version = 1
+}
+
+# Lets app_sa read the DB password secret.
+resource "google_secret_manager_secret_iam_member" "app_sa_db_password" {
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.db_password.secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.app_sa.email}"
+}
+
+
+resource "google_cloud_run_v2_service" "app" {
+  provider = google-beta
+  functional_type = "FUNCTIONAL_TYPE_AGENT"
+  name                = var.project_name
+  location            = var.region
+  project             = var.project_id
+  deletion_protection = false
+  ingress             = "INGRESS_TRAFFIC_ALL"
+  labels = {
+    "created-by"                  = "agents-cli"
+  }
+
+  template {
+    containers {
+      image = "us-docker.pkg.dev/cloudrun/container/hello"
+
+      env {
+        name  = "APP_URL"
+        value = "https://${var.project_name}-${data.google_project.project.number}.${var.region}.run.app"
+      }
+
+      env {
+        name  = "GOOGLE_CLOUD_PROJECT"
+        value = var.project_id
+      }
+
+      env {
+        name  = "GOOGLE_CLOUD_LOCATION"
+        value = "global"
+      }
+
+      env {
+        name  = "GOOGLE_GENAI_USE_ENTERPRISE"
+        value = "True"
+      }
+
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "4Gi"
+        }
+      }
+      # Mount the volume
+      volume_mounts {
+        name       = "cloudsql"
+        mount_path = "/cloudsql"
+      }
+
+      # Environment variables
+      env {
+        name  = "INSTANCE_CONNECTION_NAME"
+        value = google_sql_database_instance.session_db.connection_name
+      }
+
+      env {
+        name = "DB_PASS"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.db_password.secret_id
+            version = "latest"
+          }
+        }
+      }
+
+      env {
+        name  = "DB_NAME"
+        value = "${var.project_name}"
+      }
+
+      env {
+        name  = "DB_USER"
+        value = "${var.project_name}"
+      }
+
+      env {
+        name  = "LOGS_BUCKET_NAME"
+        value = google_storage_bucket.logs_data_bucket.name
+      }
+
+      env {
+        name  = "OTEL_SERVICE_NAME"
+        value = "orderguard-agent"
+      }
+
+      env {
+        name  = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
+        value = "NO_CONTENT"
+      }
+
+      env {
+        name  = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS"
+        value = "false"
+      }
+
+      env {
+        name  = "OTEL_SEMCONV_STABILITY_OPT_IN"
+        value = "gen_ai_latest_experimental"
+      }
+
+      env {
+        name  = "OTEL_INSTRUMENTATION_GENAI_UPLOAD_FORMAT"
+        value = "jsonl"
+      }
+
+      env {
+        name  = "OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK"
+        value = "upload"
+      }
+
+      env {
+        name  = "OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH"
+        value = "gs://${google_storage_bucket.logs_data_bucket.name}/completions"
+      }
+    }
+
+    workload_identity_config {
+      identity_type = "IDENTITY_TYPE_AGENT_IDENTITY"
+    }
+
+    service_account = google_service_account.app_sa.email
+    max_instance_request_concurrency = 8
+
+    scaling {
+      min_instance_count = 1
+      max_instance_count = 10
+    }
+
+    session_affinity = true
+    # Cloud SQL volume
+    volumes {
+      name = "cloudsql"
+      cloud_sql_instance {
+        instances = [google_sql_database_instance.session_db.connection_name]
+      }
+    }
+  }
+
+  traffic {
+    type    = "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST"
+    percent = 100
+  }
+
+  # Deploys replace the image outside Terraform (e.g., CI/CD pipelines), and
+  # `agents-cli deploy --agent-identity` sets the workload identity. Prevent
+  # both from being overwritten by Terraform.
+  lifecycle {
+    ignore_changes = [
+      template[0].containers[0].image,
+      template[0].workload_identity_config,
+    ]
+  }
+
+  # Make dependencies conditional to avoid errors.
+  depends_on = [
+    resource.google_project_service.services,
+    google_sql_user.db_user,
+    google_secret_manager_secret_version.db_password,
+    google_secret_manager_secret_iam_member.app_sa_db_password,
+  ]
+}
