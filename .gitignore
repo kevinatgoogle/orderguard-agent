@@ -197,6 +197,7 @@ Thumbs.db
 # ADK
 .adk/
 .agents-cli-spec.md
+uv.lock
 data/
 *.db
 *.sqlite3
